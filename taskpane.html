@@ -38,6 +38,10 @@
   .msg.a { background:var(--bg); border:1px solid var(--line); margin-right:12px; }
   .check { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; }
   .check input { width:auto; }
+  .thumbs { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .thumbs div { position:relative; }
+  .thumbs img { width:72px; height:72px; object-fit:cover; border:1px solid var(--line); border-radius:6px; }
+  .thumbs b { position:absolute; top:-6px; right:-6px; background:var(--err); color:#fff; border-radius:50%; width:18px; height:18px; font-size:11px; line-height:18px; text-align:center; cursor:pointer; }
   .tag { display:inline-block; font-size:10px; padding:2px 6px; border-radius:10px; background:#E8EEF8; color:var(--navy); margin-left:6px; }
 </style>
 </head>
@@ -57,7 +61,13 @@
 <section id="solve" class="on">
   <label for="soal">Soal</label>
   <textarea id="soal" placeholder="Paste soal akuntansi di sini, atau pilih sel yang berisi soal lalu klik 'Ambil dari sel terpilih'."></textarea>
-  <button class="btn sec" id="grabSoal">Ambil dari sel terpilih</button>
+  <div class="row">
+    <button class="btn sec" id="grabSoal">Ambil dari sel terpilih</button>
+    <button class="btn sec" id="pickImg">Foto / gambar soal</button>
+  </div>
+  <input type="file" id="imgFile" accept="image/*" multiple style="display:none">
+  <div id="imgPrev" class="thumbs"></div>
+  <div class="hint">Soal di kertas? Foto dengan HP/kamera laptop lalu pilih gambarnya (bisa beberapa halaman). Teks di kotak soal boleh kosong atau berisi instruksi tambahan.</div>
   <div class="check"><input type="checkbox" id="withSteps" checked><span>Sertakan penjelasan langkah dan dasar PSAK</span></div>
   <button class="btn" id="btnSolve">Selesaikan ke sheet baru</button>
   <div class="status" id="stSolve"></div>
@@ -356,22 +366,66 @@ function summary(j) {
 }
 function esc(s) { return String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
 
+/* ---------- FOTO SOAL ---------- */
+let images = [];   // {media_type, data}
+function renderThumbs() {
+  $("imgPrev").innerHTML = "";
+  images.forEach((im, i) => {
+    const d = document.createElement("div");
+    d.innerHTML = `<img src="data:${im.media_type};base64,${im.data}"><b title="Hapus">×</b>`;
+    d.querySelector("b").onclick = () => { images.splice(i, 1); renderThumbs(); };
+    $("imgPrev").appendChild(d);
+  });
+}
+function shrink(file) {
+  return new Promise((ok, bad) => {
+    const fr = new FileReader();
+    fr.onerror = () => bad(new Error("Gagal membaca gambar."));
+    fr.onload = () => {
+      const img = new Image();
+      img.onerror = () => bad(new Error("Format gambar tidak didukung (pakai JPG/PNG)."));
+      img.onload = () => {
+        const max = 1600, k = Math.min(1, max / Math.max(img.width, img.height));
+        const cv = document.createElement("canvas");
+        cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+        const g = cv.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, cv.width, cv.height); g.drawImage(img, 0, 0, cv.width, cv.height);
+        ok({ media_type: "image/jpeg", data: cv.toDataURL("image/jpeg", 0.85).split(",")[1] });
+      };
+      img.src = fr.result;
+    };
+    fr.readAsDataURL(file);
+  });
+}
+$("pickImg").onclick = () => $("imgFile").click();
+$("imgFile").onchange = async e => {
+  try {
+    for (const f of e.target.files) { if (images.length >= 5) break; images.push(await shrink(f)); }
+    renderThumbs(); status("stSolve", "ok", images.length + " gambar siap.");
+  } catch (er) { status("stSolve", "err", er.message); }
+  e.target.value = "";
+};
+
 /* ---------- SELESAIKAN ---------- */
 $("grabSoal").onclick = async () => {
   try { const s = await selectionText(); if (!s.txt) return status("stSolve", "err", "Sel terpilih kosong."); $("soal").value = s.txt; status("stSolve", "ok", "Diambil dari " + s.address); }
   catch (e) { status("stSolve", "err", e.message); }
 };
 $("btnSolve").onclick = async () => {
-  const soal = $("soal").value.trim(); if (!soal) return status("stSolve", "err", "Isi soal dulu.");
+  const soal = $("soal").value.trim(); if (!soal && !images.length) return status("stSolve", "err", "Isi soal atau tambahkan foto soal dulu.");
+  if (images.length && store.get("prov", "claude") === "ollama") return status("stSolve", "err", "Foto soal hanya bisa dengan mesin Claude (online).");
   const steps = $("withSteps").checked;
   busy(true, "btnSolve"); $("outSolve").style.display = "none";
   status("stSolve", "info", "Sedang mengerjakan soal... (biasanya 20–60 detik)");
   try {
-    const txt = await ai(BASE + "\n" + NUMRULE + "\n" + SOLVE_SCHEMA, [{ role: "user", content: "Selesaikan soal berikut secara lengkap:\n\n" + soal }], 12000, true);
+    const content = images.length
+      ? [...images.map(im => ({ type: "image", source: { type: "base64", media_type: im.media_type, data: im.data } })),
+         { type: "text", text: "Soal ada di gambar di atas (bisa beberapa halaman, urut). Baca semua angka dengan teliti, tulis ulang soalnya secara ringkas di 'asumsi' bila ada bagian yang kurang jelas, lalu selesaikan secara lengkap." + (soal ? "\n\nInstruksi tambahan: " + soal : "") }]
+      : "Selesaikan soal berikut secara lengkap:\n\n" + soal;
+    const txt = await ai(BASE + "\n" + NUMRULE + "\n" + SOLVE_SCHEMA, [{ role: "user", content }], 12000, true);
     const j = parseJson(txt);
     const name = await Excel.run(async ctx => {
       const { ws, name } = await newSheet(ctx, "Jawaban");
-      const w = W(ws); w.para("Soal:", { bold: true }); w.para(soal, { fill: "#F2F2F2" }); w.skip();
+      const w = W(ws); w.para("Soal:", { bold: true }); w.para(soal || ("(dari " + images.length + " foto soal)"), { fill: "#F2F2F2" }); w.skip();
       writeSolution(w, j, steps); ws.activate(); await ctx.sync(); return name;
     });
     status("stSolve", "ok", "Selesai, lihat sheet " + name + ".");
